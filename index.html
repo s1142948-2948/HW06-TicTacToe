@@ -1,0 +1,403 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>1142948 HW06 井字棋</title>
+<style>
+  :root { --bg:#10243a; --x:#ffb703; --o:#8ecae6; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg); color: #fff;
+    font-family: "Microsoft JhengHei UI", "Microsoft JhengHei", "PingFang TC", "Noto Sans TC", sans-serif;
+    display: flex; align-items: center; justify-content: center;
+    user-select: none; -webkit-user-select: none;
+  }
+  .app { width: 400px; max-width: 100%; text-align: center; padding: 10px; }
+  h1 { font-size: 24px; margin: 4px 0 10px; }
+  #status { font-size: 22px; font-weight: bold; height: 34px; line-height: 34px; margin-bottom: 8px; }
+  canvas { width: 360px; height: 360px; max-width: 100%; touch-action: manipulation; display: block; margin: 0 auto; }
+  #score { margin: 12px 0; font-size: 16px; height: 30px; line-height: 30px; }
+  .btns { display: flex; gap: 14px; justify-content: center; }
+  button {
+    border: 0; border-radius: 4px; padding: 0 18px; height: 38px;
+    font: bold 16px inherit; font-family: inherit; color: var(--bg); cursor: pointer;
+  }
+  button:active { transform: translateY(1px); }
+  #restart { background: var(--x); width: 150px; }
+  #music { background: var(--o); width: 135px; }
+</style>
+</head>
+<body>
+<div class="app">
+  <h1>1142948 HW06 井字棋</h1>
+  <div id="status"></div>
+  <canvas id="board" width="360" height="360"></canvas>
+  <div id="score"></div>
+  <div class="btns">
+    <button id="restart">重新開始</button>
+    <button id="music">音樂：開</button>
+  </div>
+</div>
+
+<script>
+"use strict";
+
+/* ================= 音效 (WebAudio) ================= */
+const Sound = (() => {
+  let ctx = null, enabled = true, musicTimer = null, step = 0, started = false;
+
+  function ensure() {
+    if (!ctx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      ctx = new AC();
+    }
+    if (ctx.state === "suspended") ctx.resume();
+    return ctx;
+  }
+
+  function tone(freq, start, dur, type = "sine", vol = 0.15) {
+    const c = ensure(); if (!c) return;
+    const o = c.createOscillator(), g = c.createGain();
+    o.type = type; o.frequency.value = freq;
+    const t = c.currentTime + start;
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(vol, t + 0.01);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g).connect(c.destination);
+    o.start(t); o.stop(t + dur + 0.05);
+  }
+
+  const effects = {
+    click: () => tone(600, 0, 0.08, "square", 0.08),
+    x:     () => tone(520, 0, 0.12, "triangle", 0.2),
+    o:     () => tone(780, 0, 0.12, "sine", 0.2),
+    win:   () => [523, 659, 784, 1047].forEach((f, i) => tone(f, i * 0.12, 0.25, "triangle", 0.2)),
+    lose:  () => [392, 330, 262, 196].forEach((f, i) => tone(f, i * 0.18, 0.3, "sawtooth", 0.12)),
+    draw:  () => { tone(440, 0, 0.2, "sine", 0.15); tone(440, 0.25, 0.2, "sine", 0.15); }
+  };
+
+  // 簡單的琶音背景音樂 (C - Am - F - G)
+  const chords = [
+    [262, 330, 392, 330], [220, 262, 330, 262],
+    [175, 220, 262, 220], [196, 247, 294, 247]
+  ];
+  function musicTick() {
+    const chord = chords[Math.floor(step / 4) % chords.length];
+    tone(chord[step % 4], 0, 0.35, "sine", 0.04);
+    if (step % 4 === 0) tone(chord[0] / 2, 0, 0.7, "triangle", 0.05);
+    step++;
+  }
+  function startMusic() {
+    if (musicTimer || !enabled) return;
+    if (!ensure()) return;
+    musicTimer = setInterval(musicTick, 300);
+  }
+  function stopMusic() { clearInterval(musicTimer); musicTimer = null; }
+
+  return {
+    get enabled() { return enabled; },
+    play(name) { if (enabled && effects[name]) effects[name](); },
+    // 瀏覽器要求使用者互動後才能發聲
+    unlock() { if (started) return; started = true; ensure(); startMusic(); },
+    toggle() {
+      enabled = !enabled;
+      if (enabled) { if (started) startMusic(); } else stopMusic();
+      return enabled;
+    }
+  };
+})();
+
+/* ================= 遊戲 ================= */
+const HUMAN = "O", AI = "X";
+const LINES = [[0,1,2],[3,4,5],[6,7,8],[0,3,6],[1,4,7],[2,5,8],[0,4,8],[2,4,6]];
+const BG = "rgb(16,36,58)", GRID = "rgb(47,90,130)", HOVER = "rgb(24,53,82)";
+const X_COLOR = "rgb(255,183,3)", O_COLOR = "rgb(142,202,230)", WIN_COLOR = "rgb(251,133,0)";
+const CONFETTI = ["rgb(255,183,3)","rgb(142,202,230)","rgb(251,133,0)","#fff","rgb(144,238,144)","rgb(255,105,180)"];
+
+const canvas = document.getElementById("board");
+const ctx = canvas.getContext("2d");
+const statusEl = document.getElementById("status");
+const scoreEl = document.getElementById("score");
+const SIZE = 360, CELL = SIZE / 3;
+
+// 高解析度螢幕支援
+(function setupHiDpi() {
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = SIZE * dpr; canvas.height = SIZE * dpr;
+  ctx.scale(dpr, dpr);
+})();
+
+let board, progress, particles, ripples, winLine, lineProgress, shake, blink;
+let over, aiThinking, hover = -1, aiTimeout = null;
+let scoreHuman = 0, scoreDraw = 0, scoreAi = 0;
+
+function resetGame() {
+  clearTimeout(aiTimeout);
+  board = Array(9).fill(null);
+  progress = Array(9).fill(0);
+  particles = []; ripples = [];
+  winLine = null; lineProgress = 0; shake = 0; blink = 0;
+  over = false; aiThinking = false;
+  statusEl.textContent = ""; statusEl.style.color = "#fff";
+  updateScore();
+}
+function updateScore() {
+  scoreEl.textContent = `你 ${scoreHuman}　平手 ${scoreDraw}　電腦 ${scoreAi}`;
+}
+
+const cellCenter = i => ({ x: (i % 3) * CELL + CELL / 2, y: Math.floor(i / 3) * CELL + CELL / 2 });
+function cellAt(mx, my) {
+  const col = Math.floor(mx / CELL), row = Math.floor(my / CELL);
+  return (col < 0 || col > 2 || row < 0 || row > 2) ? -1 : row * 3 + col;
+}
+function mousePos(e) {
+  const r = canvas.getBoundingClientRect();
+  return { x: (e.clientX - r.left) * SIZE / r.width, y: (e.clientY - r.top) * SIZE / r.height };
+}
+
+canvas.addEventListener("mousemove", e => { const p = mousePos(e); hover = cellAt(p.x, p.y); });
+canvas.addEventListener("mouseleave", () => { hover = -1; });
+canvas.addEventListener("click", e => {
+  Sound.unlock();
+  const p = mousePos(e), i = cellAt(p.x, p.y);
+  if (i < 0 || over || aiThinking || board[i]) return;
+  placePiece(i, HUMAN);
+  if (checkEnd()) return;
+  aiThinking = true;
+  aiTimeout = setTimeout(() => {
+    placePiece(bestMove(), AI);
+    aiThinking = false;
+    checkEnd();
+  }, 650);
+});
+
+document.getElementById("restart").addEventListener("click", () => {
+  Sound.unlock(); Sound.play("click"); resetGame();
+});
+const musicBtn = document.getElementById("music");
+musicBtn.addEventListener("click", () => {
+  Sound.unlock();
+  musicBtn.textContent = Sound.toggle() ? "音樂：開" : "音樂：關";
+});
+// 第一次按任何地方就開始播放背景音樂
+window.addEventListener("pointerdown", () => Sound.unlock(), { once: true });
+
+function placePiece(i, mark) {
+  board[i] = mark; progress[i] = 0;
+  Sound.play(mark === "X" ? "x" : "o");
+  spawnPlaceEffect(i, mark);
+}
+
+function spawnPlaceEffect(i, mark) {
+  const c = cellCenter(i), col = mark === "X" ? X_COLOR : O_COLOR;
+  ripples.push({ x: c.x, y: c.y, t: 0, color: col });
+  for (let k = 0; k < 16; k++) {
+    const a = Math.random() * Math.PI * 2, s = 2 + Math.random() * 4;
+    particles.push({
+      x: c.x, y: c.y, vx: Math.cos(a) * s, vy: Math.sin(a) * s,
+      life: 1, decay: 0.03 + Math.random() * 0.02, size: 3 + Math.random() * 4,
+      color: col, gravity: false
+    });
+  }
+}
+function spawnConfetti(line) {
+  for (let k = 0; k < 70; k++) {
+    const c = cellCenter(line[Math.floor(Math.random() * 3)]);
+    particles.push({
+      x: c.x, y: c.y, vx: (Math.random() - 0.5) * 7, vy: -(2 + Math.random() * 7),
+      life: 1, decay: 0.012 + Math.random() * 0.01, size: 4 + Math.random() * 5,
+      color: CONFETTI[Math.floor(Math.random() * CONFETTI.length)], gravity: true
+    });
+  }
+}
+
+function getWinner(b) {
+  for (const l of LINES) if (b[l[0]] && b[l[0]] === b[l[1]] && b[l[0]] === b[l[2]]) return l;
+  return null;
+}
+const full = b => b.every(c => c);
+
+function checkEnd() {
+  const w = getWinner(board);
+  if (w) {
+    over = true; winLine = w;
+    if (board[w[0]] === HUMAN) {
+      scoreHuman++;
+      statusEl.textContent = "勝利"; statusEl.style.color = "rgb(144,238,144)";
+      Sound.play("win"); spawnConfetti(w);
+    } else {
+      scoreAi++;
+      statusEl.textContent = "失敗"; statusEl.style.color = "rgb(255,107,107)";
+      Sound.play("lose"); shake = 14;
+    }
+  } else if (full(board)) {
+    over = true; scoreDraw++;
+    statusEl.textContent = "平手"; statusEl.style.color = "#fff";
+    Sound.play("draw");
+  } else return false;
+  updateScore();
+  return true;
+}
+
+/* ===== AI: Minimax + Alpha-Beta ===== */
+function bestMove() {
+  let best = -Infinity, move = -1;
+  for (let i = 0; i < 9; i++) {
+    if (board[i]) continue;
+    board[i] = AI;
+    const s = minimax(false, 1, -Infinity, Infinity);
+    board[i] = null;
+    if (s > best) { best = s; move = i; }
+  }
+  return move;
+}
+function minimax(isAi, depth, alpha, beta) {
+  const w = getWinner(board);
+  if (w) return board[w[0]] === AI ? 10 - depth : depth - 10;
+  if (full(board)) return 0;
+  let best = isAi ? -Infinity : Infinity;
+  for (let i = 0; i < 9; i++) {
+    if (board[i]) continue;
+    board[i] = isAi ? AI : HUMAN;
+    const s = minimax(!isAi, depth + 1, alpha, beta);
+    board[i] = null;
+    if (isAi) { best = Math.max(best, s); alpha = Math.max(alpha, s); }
+    else { best = Math.min(best, s); beta = Math.min(beta, s); }
+    if (beta <= alpha) break;
+  }
+  return best;
+}
+
+/* ===== 動畫更新 (每 16ms 一步,與原程式相同速度) ===== */
+function animTick() {
+  for (let i = 0; i < 9; i++)
+    if (board[i] && progress[i] < 1) progress[i] = Math.min(1, progress[i] + 0.07);
+
+  if (winLine) {
+    blink++;
+    const done = winLine.every(i => progress[i] >= 1);
+    if (done && lineProgress < 1) lineProgress = Math.min(1, lineProgress + 0.05);
+  }
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx; p.y += p.vy;
+    if (p.gravity) p.vy += 0.18;
+    p.vx *= 0.98; p.life -= p.decay;
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+  for (let i = ripples.length - 1; i >= 0; i--) {
+    ripples[i].t += 0.05;
+    if (ripples[i].t >= 1) ripples.splice(i, 1);
+  }
+  shake = shake > 0.3 ? shake * 0.88 : 0;
+}
+
+/* ===== 繪圖 ===== */
+function easeOutBack(t) {
+  const c1 = 1.70158, c3 = c1 + 1, u = t - 1;
+  return 1 + c3 * u * u * u + c1 * u * u;
+}
+
+function drawMark(i) {
+  const c = CELL;
+  const left = (i % 3) * c + c * 0.25, top = Math.floor(i / 3) * c + c * 0.25;
+  const right = left + c * 0.5, bottom = top + c * 0.5;
+  const p = progress[i];
+
+  let col = board[i] === "X" ? X_COLOR : O_COLOR;
+  if (winLine && winLine.includes(i)) col = Math.floor(blink / 8) % 2 === 0 ? WIN_COLOR : "#fff";
+
+  const center = cellCenter(i);
+  const scale = 0.6 + 0.4 * easeOutBack(Math.min(p, 1));
+  ctx.save();
+  ctx.translate(center.x, center.y);
+  ctx.scale(scale, scale);
+  ctx.translate(-center.x, -center.y);
+
+  ctx.strokeStyle = col; ctx.lineWidth = 11; ctx.lineCap = "round";
+  if (board[i] === "X") {
+    const a = Math.min(p * 2, 1), b = Math.max(p * 2 - 1, 0);
+    ctx.beginPath();
+    ctx.moveTo(left, top);
+    ctx.lineTo(left + (right - left) * a, top + (bottom - top) * a);
+    ctx.stroke();
+    if (b > 0) {
+      ctx.beginPath();
+      ctx.moveTo(right, top);
+      ctx.lineTo(right + (left - right) * b, top + (bottom - top) * b);
+      ctx.stroke();
+    }
+  } else if (p > 0) {
+    ctx.beginPath();
+    ctx.arc(center.x, center.y, (right - left) / 2, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * p);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function draw() {
+  const c = CELL;
+  ctx.save();
+  ctx.fillStyle = BG;
+  ctx.fillRect(0, 0, SIZE, SIZE);
+
+  if (shake > 0)
+    ctx.translate((Math.random() - 0.5) * shake * 2, (Math.random() - 0.5) * shake * 2);
+
+  if (!over && !aiThinking && hover >= 0 && !board[hover]) {
+    ctx.fillStyle = HOVER;
+    ctx.fillRect((hover % 3) * c + 4, Math.floor(hover / 3) * c + 4, c - 8, c - 8);
+  }
+
+  ctx.strokeStyle = GRID; ctx.lineWidth = 6; ctx.lineCap = "round";
+  for (let k = 1; k <= 2; k++) {
+    ctx.beginPath(); ctx.moveTo(k * c, 10); ctx.lineTo(k * c, SIZE - 10); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(10, k * c); ctx.lineTo(SIZE - 10, k * c); ctx.stroke();
+  }
+
+  for (let i = 0; i < 9; i++) if (board[i]) drawMark(i);
+
+  if (winLine && lineProgress > 0) {
+    const a = cellCenter(winLine[0]), b = cellCenter(winLine[2]);
+    const dx = b.x - a.x, dy = b.y - a.y, len = Math.hypot(dx, dy);
+    const ux = dx / len, uy = dy / len, ext = c * 0.3;
+    const s = { x: a.x - ux * ext, y: a.y - uy * ext };
+    const t = { x: b.x + ux * ext, y: b.y + uy * ext };
+    ctx.strokeStyle = "#fff"; ctx.lineWidth = 8; ctx.lineCap = "round";
+    ctx.beginPath(); ctx.moveTo(s.x, s.y);
+    ctx.lineTo(s.x + (t.x - s.x) * lineProgress, s.y + (t.y - s.y) * lineProgress);
+    ctx.stroke();
+  }
+
+  for (const r of ripples) {
+    const radius = c * 0.15 + r.t * c * 0.45;
+    ctx.globalAlpha = Math.max(0, 1 - r.t) * 0.8;
+    ctx.strokeStyle = r.color; ctx.lineWidth = 4 * (1 - r.t) + 1;
+    ctx.beginPath(); ctx.arc(r.x, r.y, radius, 0, Math.PI * 2); ctx.stroke();
+  }
+  for (const p of particles) {
+    ctx.globalAlpha = Math.max(0, Math.min(1, p.life));
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.size / 2, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+}
+
+/* ===== 主迴圈:固定 16ms 邏輯步進 ===== */
+let last = performance.now(), acc = 0;
+function loop(now) {
+  acc += Math.min(now - last, 100);
+  last = now;
+  while (acc >= 16) { animTick(); acc -= 16; }
+  draw();
+  requestAnimationFrame(loop);
+}
+
+resetGame();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
